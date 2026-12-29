@@ -1,15 +1,56 @@
-# Work Manager Demo App Key Takeaways
-1. Work manager works in foreground on both iOS and Android and this is obvious and self-explanatory.
+# Background image uploads in Flutter
 
-2. On Android, work manager works perfectly when app is either backgrounded or killed / terminated without any issues whatsoever.
+Take a photo offline, close the app, and have it upload later. This demo is how I found out what iOS and Android really allow.
 
-3. On iPhone, work manager periodic task works when app is in background but NOT when killed. Also, when the task runs, it has restricted file access and the image inside applicationDocumentsDirectory is not accessible.
-4. Therefore, we decided to encode the image as a ByteArray in Hive.
+It queues images in Hive and uploads them with [workmanager](https://pub.dev/packages/workmanager). A small Flask server receives them and can fail on purpose, so you can watch the retries.
 
-# Work Manager Current Flow
+## What I found
 
-1. Whenever app is opened, a periodic task is registered. The policy is set to ExistingWorkPolicy.update, which means the next occurrence will always happen after 15 minutes whenever app is opened. This will help avoid any coincidental clashes.
+| App state | Android | iOS |
+| :-- | :-- | :-- |
+| Open | Runs | Runs |
+| In the background | Runs | Runs, when iOS decides to |
+| Closed by the user | Runs | Doesn't run |
 
-2. Whenever app is opened, a one-off task in the background is run which tries uploading pending images.
+**On iOS, the background task couldn't read the image file** from the app's documents directory. So the queue stores the image's bytes in Hive instead of a path to a file.
 
-3. On the image screen, we can show the status of pending images to the user and give options for retrying specific images, retrying all, deleting, cancelling, etc. This will happen on the Flutter side, i.e., using Futures / regular dart code and not a background task.
+## How it works
+
+```mermaid
+flowchart LR
+  A[Camera or gallery] --> Q[(Hive queue<br/>image bytes)]
+  Q --> O[One-off task<br/>on every launch]
+  Q --> P[Periodic task<br/>every 15 minutes]
+  Q --> B[Buttons in the app]
+  O --> S[Upload]
+  P --> S
+  B --> S
+  S -->|200| D[Removed from queue]
+  S -->|error| Q
+```
+
+- **Two background tasks.** The one-off task clears the queue soon after launch. The periodic one catches what is left.
+- **Limits that fit iOS.** A background run stops at 25 seconds to stay under the system's 30. It sends three images at most and gives each one 10 seconds.
+- **Retries that end.** After five failed background attempts, an image is marked as failed and waits for you. Retrying by hand doesn't count towards the five.
+
+The code to read first is [`workmanager_service.dart`](lib/services/workmanager_service.dart) and [`upload_service.dart`](lib/services/upload_service.dart).
+
+## Try it
+
+Start the server on macOS or Linux. The script installs its Python packages if they are missing, and prints the address to use:
+
+```bash
+./start_server.sh
+```
+
+Then run the app with `flutter run`, on a phone on the same Wi-Fi. Paste the server's address into the app and press **Save**.
+
+To see the retries, make the server refuse uploads:
+
+```bash
+curl -X POST http://localhost:5001/api/config \
+  -H "Content-Type: application/json" \
+  -d '{"simulateFailure": true}'
+```
+
+On an iPhone, turn on Background App Refresh. iOS treats 15 minutes as the shortest gap and picks the real time itself.
